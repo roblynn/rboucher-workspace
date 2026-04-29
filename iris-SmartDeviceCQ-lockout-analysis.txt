@@ -1,0 +1,150 @@
+IRIS SmartDeviceCQ - Channel Lockout Analysis
+==============================================
+Date: 2026-04-29
+Repo Analysed: Guardian-Mobility/iris-SmartDeviceCQ
+Config File: 9607~processor-tc-config.xml
+
+SYMPTOM
+-------
+GNSS is available and position reports are correctly logged to file,
+but are not transmitted over the air.
+
+CONFIGURATION SUMMARY (from XML)
+---------------------------------
+Channel   | Enabled | Model     | Notes
+----------|---------|-----------|----------------------------------------------
+Iridium   | YES     | 9602      | Serial (IRIDIUM port), 19200 baud
+CERTUS    | YES     | G6        | TCP/UDP, prod.track.outerlink.com:8002, GW 192.168.10.1
+GPRS1     | NO      | 900D      | Disabled; DefaultGW contains corrupt value: HASH(0x20628d8)
+VIASAT    | NO      | VMT-2110  | Disabled
+
+Only Iridium and CERTUS are loaded into ChanTable at startup.
+
+
+BUG 1 - DEFINITIVE LOCKOUT: Iridium readThread/writeThread are static and never nulled on Close
+------------------------------------------------------------------------------------------------
+File: ClientLib.Comms/IridiumClient.cs
+
+The readThread and writeThread fields are declared static:
+
+    private static Thread readThread = null;
+    private static Thread writeThread = null;
+
+In Close(), readThread is joined but never set to null. writeThread is
+never joined or set to null.
+
+In Connect() (called on every Reconnect()), the guard checks:
+
+    if (readThread == null)   // never null after first connect - thread NOT restarted
+    if (writeThread == null)  // never null after first connect - thread NOT restarted
+
+After any Reconnect() call, both Iridium worker threads exit (_continue = false)
+but are never restarted. The serial port is re-opened but nothing reads or writes
+to it. Iridium is permanently locked out for the lifetime of the process.
+
+FIX: In Close(), null both thread fields after stopping:
+    readThread.Join();
+    readThread = null;          // ADD THIS
+
+    _continue = false;
+    writeThread?.Join(5000);
+    writeThread = null;         // ADD THIS
+
+
+BUG 2 - STARTUP LOCKOUT: ReportingChanID stays None until a channel reaches READY_TO_SEND
+-------------------------------------------------------------------------------------------
+File: ClientLib.Comms/CommChanMgr.cs
+
+In ProcessTxMsgThreadProc(), if ReportingChanID == None, all dequeued TX
+packets are silently discarded with no retry and no requeue:
+
+    if (!(_txQueue.Dequeue() is TxChannelPacket txChannelPacket)
+        || ReportingChanID == CommChannelID.None)
+    {
+        continue;   // packet is GONE
+    }
+
+CommChanMgrThread only sets ReportingChanID when a channel transitions to
+READY_TO_SEND:
+  - CERTUS: requires successful TCP connection + logon ACK from server
+  - Iridium: requires a successful SBDI/SBDIX session response
+
+If neither occurs (CERTUS server unreachable, Iridium antenna blocked),
+ReportingChanID stays None indefinitely. AutoReportingThread creates packets
+correctly, but they are dequeued and thrown away before reaching any radio.
+
+THIS IS THE MOST LIKELY CAUSE OF THE REPORTED SYMPTOM.
+
+FIX: Do not dequeue the packet before confirming a channel is available.
+Hold or requeue the packet when ReportingChanID == None, rather than
+discarding it.
+
+
+BUG 3 - Iridium READY_TO_SEND drain with no automatic recovery
+---------------------------------------------------------------
+File: ClientLib.Comms/IridiumClient.cs
+
+StatusTimerCallbackDelegate() decrements iReadyToSend (starts at 5) on every
+timer tick where bLastTxAttemptOk == false. When it reaches 0, READY_TO_SEND
+is cleared from the channel status.
+
+bLastTxAttemptOk is only set true inside the CSQ handler in ReadThread.
+If the Iridium modem stops responding (hung, power cycled), iReadyToSend
+drains to 0 and READY_TO_SEND is cleared. CommChanMgrThread will then not
+select Iridium as the reporting channel. There is no watchdog to reset the
+modem or reconnect the serial port in this path.
+
+FIX: When iReadyToSend reaches 0, trigger a modem reset sequence (DTR toggle
+or AT command) and call Reconnect() to re-attempt serial port initialisation.
+
+
+BUG 4 - No ReportingMgr.Start() called when switching to Iridium
+-----------------------------------------------------------------
+File: ClientLib.Comms/CommChanMgr.cs
+
+When CommChanMgrThread switches to Iridium, ReportingMgr.Start() is never called:
+
+    ReportingChanID = CommChannelID.Iridium;
+    commChannel?.ClearLocationReportQ();
+    commChannel?.ReportingMgr.RestartSeq();
+    // commChannel3 (Iridium) ReportingMgr.Start() is NEVER called here
+
+If Iridium's AutoReportingThread has exited (e.g. due to Bug 1), no reports
+will ever be enqueued to Iridium even after ReportingChanID is set to Iridium.
+
+FIX: Call commChannel3.ReportingMgr.Start() when switching to Iridium in
+CommChanMgrThread, consistent with how other channel switches are handled.
+
+
+PRIORITY FIX SUMMARY
+---------------------
+Priority  | Issue                                         | File
+----------|-----------------------------------------------|---------------------------
+CRITICAL  | readThread/writeThread not nulled on close    | IridiumClient.cs
+CRITICAL  | TX packets discarded when ReportingChanID     | CommChanMgr.cs
+          | == None (most likely cause of symptom)         |
+MEDIUM    | iReadyToSend drain with no modem reset        | IridiumClient.cs
+MEDIUM    | No ReportingMgr.Start() on Iridium switch     | CommChanMgr.cs
+
+
+IMMEDIATE DIAGNOSTIC STEPS
+---------------------------
+Check the application logs for the following:
+
+1. "Switch channel" messages
+   If absent, ReportingChanID is still None (Bug 2 active)
+
+2. "Logon acknowledgement received"
+   Confirms CERTUS TCP connection and server auth succeeded
+
+3. "SBDIX=> TxSuccess"
+   Confirms Iridium SBD sessions are completing
+
+4. "WriteThread:" activity after any "Trying to connect to irid" entry
+   If WriteThread messages stop after a reconnect, Bug 1 is confirmed
+
+5. CertusCtrl.bCertusOn flag in logs
+   Must be true for a CERTUS TCP connection attempt to proceed
+
+6. Check CERTUS PPP status via API at http://192.168.10.1/ppp_status
+   PPP link must be up for DNS resolution of prod.track.outerlink.com
